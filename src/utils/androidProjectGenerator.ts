@@ -4,6 +4,15 @@ function pkgToPath(packageId: string): string {
   return packageId.replace(/\./g, '/');
 }
 
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
 export function generateAndroidProjectFiles(
   state: GuardState,
   overrideConfig?: ApkBuildConfig
@@ -56,6 +65,10 @@ export function generateAndroidProjectFiles(
       ? 'app/build/outputs/apk/release/*.apk'
       : 'app/build/outputs/apk/debug/*.apk';
 
+  const coreKtxVersion = cfg.compileSdk >= 35 ? '1.15.0' : '1.13.1';
+  const activityKtxVersion = cfg.compileSdk >= 35 ? '1.9.3' : '1.9.0';
+  const safeRootName = cfg.appName.replace(/[^a-zA-Z0-9_-]/g, '') || 'EugeneGuard';
+
   const workflowYaml = `name: Build ${cfg.appName} APK
 
 on:
@@ -65,9 +78,13 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,25 +98,26 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Cache Gradle packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: \${{ runner.os }}-gradle-\${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            \${{ runner.os }}-gradle-
-
-      - name: Generate Gradle Wrapper (if missing)
+      - name: Install required Android SDK packages
         run: |
-          if [ ! -f ./gradlew ]; then
-            gradle wrapper --gradle-version 8.9
-          fi
-          chmod +x ./gradlew
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          set -o pipefail
+          sdkmanager "platform-tools" "platforms;android-${cfg.compileSdk}" "build-tools;${cfg.compileSdk}.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Verify project structure
+        run: |
+          test -f settings.gradle.kts
+          test -f gradle.properties
+          test -f app/build.gradle.kts
 
       - name: Build ${cfg.buildVariant.toUpperCase()} APK
-        run: ./gradlew ${gradleTask} --stacktrace
+        run: gradle ${gradleTask} --no-daemon --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -107,6 +125,23 @@ jobs:
           name: eugene-guard-${cfg.targetDevice.toLowerCase().replace(/\s+/g, '-')}-${cfg.buildVariant}-apk
           path: ${apkOutputPath}
           if-no-files-found: error
+`;
+
+  const gradleProperties = `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+`;
+
+  const proguardRules = `# ProGuard rules for ${cfg.appName}
+-keepattributes *Annotation*
+-keep class ${cfg.packageId}.** { *; }
+${cfg.enableShizuku ? '-keep class rikka.shizuku.** { *; }\n' : ''}${cfg.enableMagiskRoot ? '-keep class com.topjohnwu.superuser.** { *; }\n' : ''}`;
+
+  const stringsXml = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">${escapeXml(cfg.appName)}</string>
+</resources>
 `;
 
   const settingsGradle = `pluginManagement {
@@ -125,7 +160,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "${cfg.appName}"
+rootProject.name = "${safeRootName}"
 include(":app")
 `;
 
@@ -184,7 +219,8 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.core:core-ktx:${coreKtxVersion}")
+    implementation("androidx.activity:activity-ktx:${activityKtxVersion}")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
@@ -220,7 +256,7 @@ ${
 
     <application
         android:allowBackup="false"
-        android:label="${cfg.appName}"
+        android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Material3.DayNight.NoActionBar">
 
@@ -240,6 +276,9 @@ ${
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:foregroundServiceType="specialUse"
             android:exported="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Per-app local VPN firewall sinkhole" />
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
@@ -267,21 +306,12 @@ ${
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+            </intent-filter>
+            <intent-filter>
                 <action android:name="android.intent.action.PACKAGE_ADDED" />
                 <data android:scheme="package" />
             </intent-filter>
         </receiver>`
-    : ''
-}${
-  cfg.enableShizuku
-    ? `
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="\${applicationId}.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />`
     : ''
 }
     </application>
@@ -374,8 +404,21 @@ ${
 ${
   cfg.enableShizuku
     ? `                try {
-                    val process = Shizuku.newProcess(arrayOf("sh", "-c", command), null, null)
-                    process.waitFor() == 0
+                    // Use reflection because Shizuku.newProcess is private in API 13.x
+                    val method = Shizuku::class.java.getDeclaredMethod(
+                        "newProcess",
+                        Array<String>::class.java,
+                        Array<String>::class.java,
+                        String::class.java
+                    )
+                    method.isAccessible = true
+                    val process = method.invoke(
+                        null,
+                        arrayOf("sh", "-c", command),
+                        null,
+                        null
+                    ) as? Process
+                    process?.waitFor() == 0
                 } catch (_: Exception) {
                     false
                 }`
@@ -724,6 +767,27 @@ An ordinary Android APK cannot obtain Samsung Knox privileges or unconditionally
       language: 'kotlin',
       description: 'Entry activity showing detected privilege level and firewall toggle.',
       content: mainActivityKt,
+    },
+    {
+      path: 'gradle.properties',
+      label: 'gradle.properties',
+      language: 'properties',
+      description: 'Enables AndroidX, non-transitive R classes, and Gradle JVM memory settings.',
+      content: gradleProperties,
+    },
+    {
+      path: 'app/proguard-rules.pro',
+      label: 'proguard-rules.pro',
+      language: 'text',
+      description: 'ProGuard keep rules for EUGENE GUARD, Shizuku, and libsu.',
+      content: proguardRules,
+    },
+    {
+      path: 'app/src/main/res/values/strings.xml',
+      label: 'strings.xml',
+      language: 'xml',
+      description: 'Android application string resources.',
+      content: stringsXml,
     },
     {
       path: 'settings.gradle.kts',
